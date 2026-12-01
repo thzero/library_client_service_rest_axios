@@ -12,6 +12,7 @@ const separator = ': ';
 const acceptType = 'accept';
 const contentType = 'Content-Type';
 const contentTypeJson = 'application/json';
+const defaultTimeout = 30000;
 
 class AxiosRestCommunicationService extends RestCommunicationService {
 	constructor() {
@@ -63,7 +64,12 @@ class AxiosRestCommunicationService extends RestCommunicationService {
 			baseUrl += '/';
 
 		if (opts && opts.replacements)
-			baseUrl = baseUrl.replace(/\{([^\}]+)?}/g, ($1, $2) => { return opts.replacements[$2]; });
+			baseUrl = baseUrl.replace(/\{([^\}]+)?}/g, ($1, $2) => {
+				const value = opts.replacements[$2];
+				if (value === null || value === undefined)
+					throw new Error(`Missing replacement '${$2}' for backend '${key}'.`);
+				return encodeURIComponent(value);
+			});
 
 		const token = await this._addTokenHeader();
 		const headers = {};
@@ -83,15 +89,19 @@ class AxiosRestCommunicationService extends RestCommunicationService {
 		let options = {
 			baseURL: baseUrl,
 			headers: headers,
+			timeout: config.timeout ? config.timeout : defaultTimeout,
 			validateStatus: function (status) {
 				return status >= 200 && status <= 503;
 			}
 		};
-
-		if (config.timeout)
-			options.timeout = config.timeout;
 		// headers last: opts.headers alone would replace the token and correlation id
-		options = { ...options, ...opts, headers };
+		options = {
+			...options,
+			...opts,
+			allowAbsoluteUrls: false,
+			headers,
+			redact: [ ...new Set([ ...(opts?.redact ?? []), LibraryClientConstants.Headers.AuthKeys.AUTH, LibraryClientConstants.Headers.AuthKeys.API ]) ]
+		};
 
 		const instance = axios.create(options);
 
