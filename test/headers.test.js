@@ -4,15 +4,25 @@ import axios from 'axios';
 
 import AxiosRestCommunicationService from '../index';
 
-const create = async (opts) => {
-	const service = new AxiosRestCommunicationService();
-	service._logger = { debug() {}, error() {}, exception() {} };
-	service._config = { getBackend: () => ({ baseUrl: 'http://api/' }) };
-	service._addTokenHeader = async () => 'token';
-	const spy = vi.spyOn(axios, 'create');
-	await service._create('cid', 'backend', opts);
-	return spy.mock.calls[0][0];
+const service = (backend = { baseUrl: 'http://api/' }) => {
+	const result = new AxiosRestCommunicationService();
+	result._logger = { debug() {}, error() {}, exception() {} };
+	result._config = { getBackend: () => backend };
+	result._addTokenHeader = async () => 'token';
+	return result;
 };
+
+const capture = async (executor) => {
+	let captured = null;
+	executor.instance.defaults.adapter = async (config) => {
+		captured = config;
+		return { data: {}, status: 200, statusText: 'OK', headers: {}, config };
+	};
+	await executor.get('x');
+	return captured;
+};
+
+const create = async (opts, backend) => capture(await service(backend)._create('cid', 'backend', opts));
 
 describe('AxiosRestCommunicationService headers', () => {
 	afterEach(() => {
@@ -50,40 +60,25 @@ describe('AxiosRestCommunicationService headers', () => {
 	});
 
 	it('does not send the token to an absolute url', async () => {
-		const service = new AxiosRestCommunicationService();
-		service._logger = { debug() {}, error() {}, exception() {} };
-		service._config = { getBackend: () => ({ baseUrl: 'http://api/' }) };
-		service._addTokenHeader = async () => 'token';
-		const instance = await service._create('cid', 'backend');
+		const executor = await service()._create('cid', 'backend');
 		let url = null;
-		instance.defaults.adapter = async (config) => {
+		executor.instance.defaults.adapter = async (config) => {
 			url = axios.getUri(config);
 			return { data: {}, status: 200, statusText: 'OK', headers: {}, config };
 		};
 
-		await instance.get('http://evil/steal');
+		await executor.get('http://evil/steal');
 
 		expect(url.startsWith('http://api/')).toBe(true);
 	});
 
 	it('encodes replacements', async () => {
-		const service = new AxiosRestCommunicationService();
-		service._logger = { debug() {}, error() {}, exception() {} };
-		service._config = { getBackend: () => ({ baseUrl: 'http://api/{tenant}/' }) };
-		service._addTokenHeader = async () => 'token';
-		const spy = vi.spyOn(axios, 'create');
+		const options = await create({ replacements: { tenant: 'a/b@c?d#e' } }, { baseUrl: 'http://api/{tenant}/' });
 
-		await service._create('cid', 'backend', { replacements: { tenant: 'a/b@c?d#e' } });
-
-		expect(spy.mock.calls[0][0].baseURL).toBe('http://api/a%2Fb%40c%3Fd%23e/');
+		expect(options.baseURL).toBe('http://api/a%2Fb%40c%3Fd%23e/');
 	});
 
 	it('throws on a missing replacement', async () => {
-		const service = new AxiosRestCommunicationService();
-		service._logger = { debug() {}, error() {}, exception() {} };
-		service._config = { getBackend: () => ({ baseUrl: 'http://api/{tenant}/' }) };
-		service._addTokenHeader = async () => 'token';
-
-		await expect(service._create('cid', 'backend', { replacements: {} })).rejects.toThrow('tenant');
+		await expect(service({ baseUrl: 'http://api/{tenant}/' })._create('cid', 'backend', { replacements: {} })).rejects.toThrow('tenant');
 	});
 });
