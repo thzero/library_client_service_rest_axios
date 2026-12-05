@@ -16,14 +16,9 @@ describe('AxiosRestCommunicationService', () => {
 		expect(await service._validate('cid', { status: 200, data })).toBe(data);
 	});
 
-	it('_validate refreshes the token on a 401, and waits for it', async () => {
-		let refreshed = false;
-		const spy = vi.spyOn(service, '_refreshToken').mockImplementation(async () => { refreshed = true; });
-
+	it('_validate fails a 401', async () => {
 		const response = await service._validate('cid', { status: 401 });
 
-		expect(spy).toHaveBeenCalledWith('cid', true);
-		expect(refreshed).toBe(true);
 		expect(response.success).toBe(false);
 	});
 
@@ -53,5 +48,27 @@ describe('AxiosRestCommunicationService', () => {
 		await service._requestNewToken('cid', true);
 
 		expect(spy).toHaveBeenCalledWith('cid', true);
+	});
+
+	it.each([ 401, 500, 503 ])('_validate does not log or refresh a %s on a remote logger request', async (status) => {
+		service._logger = { debug() {}, error: vi.fn(), exception: vi.fn(), warn: vi.fn() };
+		const refresh = vi.spyOn(service, '_refreshToken');
+
+		const response = await service._validate('cid', { status, data: { message: 'down' } }, { noRemoteLog: true });
+
+		expect(response.success).toBe(false);
+		expect(response.message).toBe('down');
+		expect(service._logger.error).not.toHaveBeenCalled();
+		expect(service._logger.exception).not.toHaveBeenCalled();
+		expect(refresh).not.toHaveBeenCalled();
+	});
+
+	it('passes the request options on to _validate', async () => {
+		vi.spyOn(service, '_create').mockResolvedValue({ post: async () => ({ status: 500, data: {} }) });
+		const validate = vi.spyOn(service, '_validate');
+
+		await service.post('cid', 'backend', 'utility/logger', {}, { noRemoteLog: true });
+
+		expect(validate.mock.calls[0][2]).toEqual({ noRemoteLog: true });
 	});
 });

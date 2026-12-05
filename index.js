@@ -5,6 +5,7 @@ import axios from 'axios';
 import LibraryClientConstants from '@thzero/library_client/constants';
 
 import LibraryCommonUtility from '@thzero/library_common/utility';
+import Response from '@thzero/library_common/response';
 
 import RestCommunicationService from '@thzero/library_client/service/restCommunication';
 
@@ -13,11 +14,14 @@ const acceptType = 'accept';
 const contentType = 'Content-Type';
 const contentTypeJson = 'application/json';
 const defaultTimeout = 30000;
+const allowedOptions = [ 'onDownloadProgress', 'onUploadProgress', 'params', 'responseType', 'signal', 'timeout' ];
 
 class AxiosRestCommunicationService extends RestCommunicationService {
 	constructor() {
 		super();
 
+		this._instances = new Map();
+		this._refreshing = null;
 		this._serviceAuth = null;
 	}
 
@@ -28,33 +32,27 @@ class AxiosRestCommunicationService extends RestCommunicationService {
 	}
 
 	async delete(correlationId, key, url, options) {
-		const executor = await this._create(correlationId, key, options);
-		return this._validate(correlationId, await executor.delete(LibraryCommonUtility.formatUrl(url)));
+		return this._request(correlationId, key, options, (executor) => executor.delete(LibraryCommonUtility.formatUrl(url)));
 	}
 
 	async deleteById(correlationId, key, url, id, options) {
-		const executor = await this._create(correlationId, key, options);
-		return this._validate(correlationId, await executor.delete(LibraryCommonUtility.formatUrlParams(url, id)));
+		return this._request(correlationId, key, options, (executor) => executor.delete(LibraryCommonUtility.formatUrlParams(url, id)));
 	}
 
 	async get(correlationId, key, url, options) {
-		const executor = await this._create(correlationId, key, options);
-		return this._validate(correlationId, await executor.get(LibraryCommonUtility.formatUrl(url)));
+		return this._request(correlationId, key, options, (executor) => executor.get(LibraryCommonUtility.formatUrl(url)));
 	}
 
 	async getById(correlationId, key, url, id, options) {
-		const executor = await this._create(correlationId, key, options);
-		return this._validate(correlationId, await executor.get(LibraryCommonUtility.formatUrlParams(url, id)));
+		return this._request(correlationId, key, options, (executor) => executor.get(LibraryCommonUtility.formatUrlParams(url, id)));
 	}
 
 	async post(correlationId, key, url, body, options) {
-		const executor = await this._create(correlationId, key, options);
-		return this._validate(correlationId, await executor.post(LibraryCommonUtility.formatUrl(url), body));
+		return this._request(correlationId, key, options, (executor) => executor.post(LibraryCommonUtility.formatUrl(url), body));
 	}
 
 	async postById(correlationId, key, url, id, body, options) {
-		const executor = await this._create(correlationId, key, options);
-		return this._validate(correlationId, await executor.post(LibraryCommonUtility.formatUrlParams(url, id), body));
+		return this._request(correlationId, key, options, (executor) => executor.post(LibraryCommonUtility.formatUrlParams(url, id), body));
 	}
 
 	async _create(correlationId, key, opts) {
@@ -81,76 +79,100 @@ class AxiosRestCommunicationService extends RestCommunicationService {
 			headers[LibraryClientConstants.Headers.AuthKeys.AUTH] = LibraryClientConstants.Headers.AuthKeys.AUTH_BEARER + separator + token;
 		headers[acceptType] = (opts?.acceptType ?? contentTypeJson);
 		headers[contentType] = (opts?.contentType ?? contentTypeJson);
-		// a caller's headers win over the defaults; this built the merged map into opts,
-		// where it was never sent
 		if (opts && opts.headers)
 			Object.assign(headers, opts.headers);
 
-		let options = {
+		const options = {
 			baseURL: baseUrl,
-			headers: headers,
+			headers,
+			redact: [ ...new Set([ ...(opts?.redact ?? []), LibraryClientConstants.Headers.AuthKeys.AUTH, LibraryClientConstants.Headers.AuthKeys.API ]) ]
+		};
+		for (const name of allowedOptions) {
+			if (opts && Object.hasOwn(opts, name))
+				options[name] = opts[name];
+		}
+
+		const instance = this._instance(key, config);
+		return {
+			instance,
+			options,
+			token,
+			delete: (url) => instance.delete(url, options),
+			get: (url) => instance.get(url, options),
+			post: (url, body) => instance.post(url, body, options)
+		};
+	}
+
+	_instance(key, config) {
+		const cached = this._instances.get(key);
+		if (cached && (cached.config === config))
+			return cached.instance;
+
+		const options = {
+			allowAbsoluteUrls: false,
 			timeout: config.timeout ? config.timeout : defaultTimeout,
 			validateStatus: function (status) {
 				return status >= 200 && status <= 503;
 			}
 		};
-		// headers last: opts.headers alone would replace the token and correlation id
-		options = {
-			...options,
-			...opts,
-			allowAbsoluteUrls: false,
-			headers,
-			redact: [ ...new Set([ ...(opts?.redact ?? []), LibraryClientConstants.Headers.AuthKeys.AUTH, LibraryClientConstants.Headers.AuthKeys.API ]) ]
-		};
+		if (config.apiKey) {
+			options.adapter = [ 'fetch', 'xhr', 'http' ];
+			options.maxRedirects = 0;
+		}
 
 		const instance = axios.create(options);
-
-		// const unreliablePromise = (resolveOn, onReject) => () => {
-		// 	if (--resolveOn > 0) {
-		// 		onReject()
-		// 		return Promise.reject()
-		// 	}
-		// 	return Promise.resolve()
-		// }
-
-		//	 const retry = (retries, fn) => fn().catch(err => retries > 1 ? retry(retries - 1, fn) : Promise.reject(err))
-		//	 const pause = (duration) => new Promise(res => setTimeout(res, duration))
-		//	 const backoff = (retries, fn, delay = 500) =>
-		// 	fn().catch(err => retries > 1
-		//		? pause(delay).then(() => backoff(retries - 1, fn, delay * 2))
-		//		: Promise.reject(err))
-
-		// Add a response interceptor
-		// bound: axios calls these without the service as `this`
 		instance.interceptors.response.use(
-			this._interceptorSuccess.bind(this),
+			(response) => this._interceptorSuccess(response, config),
 			this._interceptorFailure.bind(this)
 		);
 
+		this._instances.set(key, { config, instance });
 		return instance;
 	}
 
 	async _interceptorFailure(error) {
-		// Any status codes that falls outside the range of 2xx cause this function to trigger// Any status codes that falls outside the range of 2xx cause this function to trigger
-		// await retry(3, unreliablePromise(3, log('Error'))).then(log('Resolved'))
+		// Any status codes that falls outside the range of 2xx cause this function to trigger
 
 		// validateStatus accepts 200-503, so a 401 normally reaches _validate, not here
-		if (error && error.response && error.response.status === 401) {
-			const correlationId = LibraryCommonUtility.correlationId();
-			try {
-				await this._refreshToken(correlationId, true);
-			}
-			catch (err) {
-				this._logger.exception('AxiosRestCommunicationService', '_interceptorFailure', err, correlationId);
-			}
-		}
+		if (error && error.response && error.response.status === 401)
+			await this._refreshShared(LibraryCommonUtility.correlationId());
 
 		return Promise.reject(error);
 	}
 
-	_interceptorSuccess(response) {
+	_interceptorSuccess(response, config) {
 		// Any status code that lie within the range of 2xx cause this function to trigger
+		const responseUrl = response?.request?.responseURL;
+		if (config?.apiKey && responseUrl && response.config?.baseURL && (new URL(responseUrl).origin !== new URL(response.config.baseURL).origin))
+			throw new Error('Request was redirected to another origin.');
 		return response;
+	}
+
+	async _refreshShared(correlationId) {
+		if (!this._refreshing) {
+			this._refreshing = Promise.resolve()
+				.then(() => this._requestNewToken(correlationId, true))
+				.catch((err) => this._logger.exception('AxiosRestCommunicationService', '_refreshShared', err, correlationId))
+				.finally(() => { this._refreshing = null; });
+		}
+		await this._refreshing;
+	}
+
+	async _request(correlationId, key, options, call) {
+		const executor = await this._create(correlationId, key, options);
+		let response = await call(executor);
+
+		if ((response.status === 401) && !options?.noRemoteLog) {
+			let token = await this._addTokenHeader();
+			if (token === executor.token) {
+				await this._refreshShared(correlationId);
+				token = await this._addTokenHeader();
+			}
+			if (token && (token !== executor.token) && !options?.ignoreToken)
+				response = await call(await this._create(correlationId, key, options));
+		}
+
+		return this._validate(correlationId, response, options);
 	}
 
 	_requestNewToken(correlationId, force) {
@@ -158,7 +180,7 @@ class AxiosRestCommunicationService extends RestCommunicationService {
 		return this._refreshToken(correlationId, force);
 	}
 
-	async _validate(correlationId, response) {
+	async _validate(correlationId, response, options) {
 		if (response.status === 200) {
 			// TODO: CRC
 			// if (response.data.results && response.data.results.data) {
@@ -169,20 +191,18 @@ class AxiosRestCommunicationService extends RestCommunicationService {
 			return response.data;
 		}
 
-		if (response.status === 401) {
-			try {
-				await this._refreshToken(correlationId, true);
-			}
-			catch (err) {
-				this._logger.exception('AxiosRestCommunicationService', '_validate', err, correlationId);
-			}
-		}
+		const body = response.data;
+		const message = body?.message ?? `Request failed (${response.status}).`;
+
+		// The remote logger's own requests: logging their failure would post to the
+		// logger again, and fail again, without end.
+		if (options?.noRemoteLog)
+			return Response.error('AxiosRestCommunicationService', '_validate', message, null, null, null, correlationId);
 
 		// The server's message and code say why it refused. Provide error upstream.
-		const body = response.data;
 		// Only the message: a code would add an entry to the response's errors, which forms
 		// show (handleError), and apps never showed anything there for a refusal.
-		return this._error('AxiosRestCommunicationService', '_validate', body?.message ?? `Request failed (${response.status}).`, null, null, null, correlationId);
+		return this._error('AxiosRestCommunicationService', '_validate', message, null, null, null, correlationId);
 	}
 }
 
